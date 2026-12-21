@@ -1,0 +1,141 @@
+name: Build Windows app
+
+# Every push builds and tests the app. Pushing a tag like v1.2.3 also
+# publishes a GitHub Release, which is what the app's update check looks at.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      # vgamepad's installer would otherwise try to install the driver on the build machine
+      VGAMEPAD_SKIP_VIGEMBUS_INSTALL: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Tag must match __version__
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          v=$(python tilt_controller.py --version | awk '{print $NF}')
+          if [ "$v" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match __version__ ($v). Bump __version__ first."
+            exit 1
+          fi
+
+      # PyInstaller is installed from source with its bootloader compiled here.
+      # The prebuilt bootloader is shared by every PyInstaller app, including
+      # malware, so antivirus engines often flag it; a fresh one avoids that.
+      - name: Install dependencies + PyInstaller (own bootloader)
+        env:
+          PYINSTALLER_COMPILE_BOOTLOADER: "1"
+        run: |
+          python -m pip install --upgrade pip wheel
+          python -m pip install aiohttp cryptography pynput vgamepad
+          python -m pip install --no-binary pyinstaller pyinstaller
+
+      - name: Build (folder app, no UPX, with version info)
+        run: |
+          python packaging/make_version_info.py packaging/version_info.txt
+          pyinstaller --noconfirm --clean --onedir --console --noupx `
+            --name PhoneSteeringWheel `
+            --version-file packaging/version_info.txt `
+            --collect-all vgamepad `
+            --hidden-import pynput.keyboard._win32 `
+            --hidden-import pynput.mouse._win32 `
+            tilt_controller.py
+
+      - name: Self-test the packaged app
+        run: dist\PhoneSteeringWheel\PhoneSteeringWheel.exe --selftest
+
+      - name: Scan with Microsoft Defender
+        shell: pwsh
+        run: |
+          $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          if (-not (Test-Path $mp)) {
+            Write-Host "::warning::Defender isn't available on this runner; scan skipped."
+            exit 0
+          }
+          & $mp -SignatureUpdate | Out-Host
+          & $mp -Scan -ScanType 3 -File "$PWD\dist" -DisableRemediation | Out-Host
+          $code = $LASTEXITCODE
+          if ($code -eq 2) { Write-Host "::error::Microsoft Defender flagged the build."; exit 1 }
+          if ($code -ne 0) { Write-Host "::warning::Defender scan couldn't run (exit $code); skipped." }
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-unsigned
+          path: dist/PhoneSteeringWheel
+          if-no-files-found: error
+
+  # Optional code signing with Microsoft Trusted Signing (Azure Artifact
+  # Signing). Signed apps don't get the "unknown publisher" SmartScreen
+  # warning. Runs only once the repository variables and secrets listed in
+  # the README are set; until then releases are unsigned.
+  sign:
+    needs: build
+    if: vars.TRUSTED_SIGNING_ACCOUNT != ''
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-unsigned
+          path: dist/PhoneSteeringWheel
+
+      - uses: azure/trusted-signing-action@v0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.TRUSTED_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ vars.TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.TRUSTED_SIGNING_PROFILE }}
+          files-folder: dist/PhoneSteeringWheel
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-signed
+          path: dist/PhoneSteeringWheel
+          if-no-files-found: error
+
+  release:
+    needs: [build, sign]
+    if: >-
+      always() && startsWith(github.ref, 'refs/tags/v') &&
+      needs.build.result == 'success' && needs.sign.result != 'failure'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.sign.result == 'success' && 'app-signed' || 'app-unsigned' }}
+          path: dist/PhoneSteeringWheel
+
+      - name: Zip
+        run: cd dist && zip -r -9 ../PhoneSteeringWheel-windows.zip PhoneSteeringWheel
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" PhoneSteeringWheel-windows.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Phone Steering Wheel $GITHUB_REF_NAME" \
+            --generate-notes

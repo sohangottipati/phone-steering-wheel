@@ -10,6 +10,10 @@ The phone just opens a web page served by this script; no app to install.
     python tilt_controller.py --keys    # keyboard mode: A/D steer, W/S gas/brake (pynput)
     python tilt_controller.py --test    # print the phone's input only
 
+Or download PhoneSteeringWheel.exe from the GitHub Releases page and
+double-click it. On launch it checks GitHub for a newer release and can
+update itself in place.
+
 The page is served over HTTPS with an auto-generated self-signed certificate,
 because browsers only hand out motion-sensor data to secure pages. Accept the
 certificate warning on the phone once.
@@ -25,11 +29,42 @@ import math
 import os
 import socket
 import ssl
+import subprocess
 import sys
 import time
 
+__version__ = "1.0.0"  # must match the release tag (vX.Y.Z); CI checks this
+
+GITHUB_REPO = "sohangottipati/phone-steering-wheel"
+ZIP_ASSET = "PhoneSteeringWheel-windows.zip"
+FROZEN = getattr(sys, "frozen", False)  # True when running as the packaged .exe
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PORT = 8765
+
+
+def data_dir():
+    """Where generated files (the HTTPS certificate) live. Next to the script
+    when run from source; a per-user folder for the packaged app, so it works
+    even if the .exe sits somewhere read-only."""
+    if not FROZEN:
+        return HERE
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    path = os.path.join(base, "PhoneSteeringWheel")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def ask(question, default=True):
+    """Yes/no prompt. Returns the default when there's no one to ask."""
+    if not sys.stdin or not sys.stdin.isatty():
+        return default
+    try:
+        answer = input(question).strip().lower()
+    except EOFError:
+        return default
+    if not answer:
+        return default
+    return answer.startswith("y")
 
 # Every value the phone sends is checked against these.
 BUTTONS = ("A", "B", "X", "Y", "LB", "RB", "START", "BACK")
@@ -42,6 +77,8 @@ WATCHDOG_SECONDS = 0.5  # no message for this long -> controller goes neutral
 # ---------------------------------------------------------------------------
 
 def check_dependencies(mode):
+    if FROZEN:  # everything is bundled into the .exe
+        return
     needed = ["aiohttp", "cryptography"]
     if mode == "gamepad":
         needed.append("vgamepad")
@@ -55,6 +92,198 @@ def check_dependencies(mode):
         print("(Using 'python -m pip' avoids installing into a different Python"
               " than the one running this script.)")
         sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Update check. On launch, ask GitHub for the latest release. If it's newer:
+#   - packaged app: download the new zip, check its SHA-256, and let the
+#     new copy replace this one (see install_update / finish_update).
+#   - running from source: say so and point at the release page.
+# Any network problem just prints a note; the app still starts.
+# ---------------------------------------------------------------------------
+
+def parse_version(text):
+    """'v1.2.3' -> (1, 2, 3). Anything after the digits of a part is ignored."""
+    parts = []
+    for piece in str(text).strip().lstrip("vV").split(".")[:3]:
+        digits = ""
+        for ch in piece:
+            if not ch.isdigit():
+                break
+            digits += ch
+        parts.append(int(digits or 0))
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def fetch_latest_release(timeout=4):
+    import urllib.request
+    req = urllib.request.Request(
+        "https://api.github.com/repos/%s/releases/latest" % GITHUB_REPO,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "PhoneSteeringWheel/%s" % __version__,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.load(resp)
+
+
+def download_asset(asset, dest):
+    """Download a release asset to dest, verifying size and SHA-256 (GitHub
+    publishes a digest for every release asset)."""
+    import hashlib
+    import urllib.request
+    url = asset["browser_download_url"]
+    expected_size = asset.get("size")
+    digest = asset.get("digest") or ""
+    expected_sha = digest.split(":", 1)[1].lower() if digest.startswith("sha256:") else None
+
+    req = urllib.request.Request(url, headers={"User-Agent": "PhoneSteeringWheel/%s" % __version__})
+    sha = hashlib.sha256()
+    done = 0
+    with urllib.request.urlopen(req, timeout=30) as resp, open(dest, "wb") as out:
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+            sha.update(chunk)
+            done += len(chunk)
+            if expected_size:
+                sys.stdout.write("\r  downloading... %d%%" % (done * 100 // expected_size))
+                sys.stdout.flush()
+    sys.stdout.write("\n")
+    if expected_size and done != expected_size:
+        raise IOError("download incomplete (%d of %d bytes)" % (done, expected_size))
+    if expected_sha and sha.hexdigest() != expected_sha:
+        raise IOError("download is corrupted (SHA-256 mismatch)")
+
+
+APP_EXE = "PhoneSteeringWheel.exe"
+
+
+def app_dir():
+    return os.path.dirname(os.path.abspath(sys.executable))
+
+
+def update_dir():
+    return os.path.join(data_dir(), "update")
+
+
+def launch(exe, args):
+    env = dict(os.environ)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # don't inherit this process's bundle state
+    subprocess.Popen([exe] + args, env=env, cwd=os.path.dirname(exe))
+
+
+def install_update(asset):
+    """Download the new version's zip, unpack it to a staging folder and start
+    it there with --finish-update. Windows locks a running app's files, so the
+    NEW copy waits for this one to exit, then copies itself over the install."""
+    import shutil
+    import zipfile
+    staging = update_dir()
+    shutil.rmtree(staging, ignore_errors=True)
+    os.makedirs(staging)
+    zip_path = os.path.join(staging, "update.zip")
+    download_asset(asset, zip_path)
+    unpacked = os.path.join(staging, "app")
+    with zipfile.ZipFile(zip_path) as z:
+        for name in z.namelist():  # refuse anything that would escape the folder
+            target = os.path.abspath(os.path.join(unpacked, name))
+            if not target.startswith(os.path.abspath(unpacked) + os.sep):
+                raise IOError("bad path in update: %s" % name)
+        z.extractall(unpacked)
+    new_exe = None
+    for root, _dirs, files in os.walk(unpacked):
+        if APP_EXE in files:
+            new_exe = os.path.join(root, APP_EXE)
+            break
+    if new_exe is None:
+        raise IOError("%s not found in the update" % APP_EXE)
+    with open(new_exe, "rb") as f:
+        if f.read(2) != b"MZ":
+            raise IOError("update does not contain a Windows program")
+    print("Installing the update...")
+    launch(new_exe, ["--finish-update", app_dir(), "--"] + sys.argv[1:])
+    sys.exit(0)
+
+
+def finish_update(target_dir, passthrough):
+    """Runs from the staging folder: copy this new version over the old
+    install (retrying until the old copy has exited), then start it."""
+    import shutil
+    source = app_dir()
+    deadline = time.time() + 60
+    while True:
+        try:
+            shutil.copytree(source, target_dir, dirs_exist_ok=True)
+            break
+        except (OSError, shutil.Error) as e:
+            if time.time() > deadline:
+                print("Couldn't finish the update: %s" % e)
+                print("Your old version is still in %s." % target_dir)
+                print("You can also download the new version manually from")
+                print("https://github.com/%s/releases/latest" % GITHUB_REPO)
+                pause_before_exit()
+                sys.exit(1)
+            time.sleep(0.5)
+    args = [a for a in passthrough if a != "--just-updated"]
+    launch(os.path.join(target_dir, APP_EXE), args + ["--just-updated"])
+    sys.exit(0)
+
+
+def remove_staging_folder():
+    """After an update, the old staging copy is no longer needed."""
+    if FROZEN and os.path.isdir(update_dir()):
+        here = os.path.abspath(app_dir())
+        if not here.startswith(os.path.abspath(update_dir())):
+            import shutil
+            shutil.rmtree(update_dir(), ignore_errors=True)
+
+
+def check_for_update():
+    print("Checking for updates...", end=" ")
+    sys.stdout.flush()
+    try:
+        release = fetch_latest_release()
+    except Exception as e:
+        if getattr(e, "code", None) == 404:
+            print("no published release found. Starting anyway.")
+        else:
+            reason = getattr(e, "code", None) or getattr(e, "reason", None) or e
+            print("couldn't reach GitHub (%s). Starting anyway." % reason)
+        return
+    latest = release.get("tag_name", "")
+    if parse_version(latest) <= parse_version(__version__):
+        print("you have the latest version (v%s)." % __version__)
+        return
+
+    page = release.get("html_url") or "https://github.com/%s/releases/latest" % GITHUB_REPO
+    print("\n\n  A new version is available: %s (you have v%s)" % (latest, __version__))
+    notes = (release.get("body") or "").strip().splitlines()
+    for line in notes[:8]:
+        print("    " + line)
+    print()
+    if not FROZEN:
+        print("  Get it with 'git pull' or from: %s\n" % page)
+        return
+    asset = None
+    for a in release.get("assets", []):
+        if a.get("name") == ZIP_ASSET:
+            asset = a
+    if asset is None:
+        print("  Download it from: %s\n" % page)
+        return
+    if not ask("  Update now? [Y/n] "):
+        print()
+        return
+    try:
+        install_update(asset)
+    except Exception as e:
+        print("  Update failed (%s). Starting the current version.\n" % e)
 
 
 # ---------------------------------------------------------------------------
@@ -76,8 +305,8 @@ def lan_ip():
 def ensure_cert(ip):
     """Create (or reuse) a self-signed cert valid for this LAN IP."""
     tag = ip.replace(".", "-")
-    cert_path = os.path.join(HERE, "tilt_cert_%s.pem" % tag)
-    key_path = os.path.join(HERE, "tilt_key_%s.pem" % tag)
+    cert_path = os.path.join(data_dir(), "tilt_cert_%s.pem" % tag)
+    key_path = os.path.join(data_dir(), "tilt_key_%s.pem" % tag)
     if os.path.exists(cert_path) and os.path.exists(key_path):
         return cert_path, key_path
 
@@ -386,26 +615,133 @@ async def run(args, output):
         await runner.cleanup()
 
 
+def pause_before_exit():
+    """A double-clicked app's window would vanish before you can read it."""
+    if FROZEN and sys.stdin and sys.stdin.isatty():
+        try:
+            input("\nPress Enter to close.")
+        except EOFError:
+            pass
+
+
+def choose_mode():
+    print()
+    print("How should the phone control this PC?")
+    print("  1) Virtual Xbox controller  (best for racing games)")
+    print("  2) Keyboard                 (A/D steer, W/S gas/brake)")
+    print("  3) Test                     (just show the phone's input)")
+    if not sys.stdin or not sys.stdin.isatty():
+        return "gamepad"
+    while True:
+        try:
+            choice = input("Choose 1-3 [1]: ").strip() or "1"
+        except EOFError:
+            return "gamepad"
+        if choice in ("1", "2", "3"):
+            return {"1": "gamepad", "2": "keys", "3": "test"}[choice]
+
+
+def vigembus_installer():
+    """The ViGEmBus driver installer that ships inside the vgamepad package."""
+    try:
+        import vgamepad
+    except Exception:
+        return None
+    arch = "x64" if sys.maxsize > 2 ** 32 else "x86"
+    msi = os.path.join(os.path.dirname(vgamepad.__file__), "win", "vigem", "install", arch,
+                       "ViGEmBusSetup_%s.msi" % arch)
+    return msi if os.path.exists(msi) else None
+
+
+def make_gamepad():
+    """Create the virtual pad. If the ViGEmBus driver is missing, offer to
+    install it, then fall back to keyboard mode if that's not possible."""
+    try:
+        return GamepadOutput()
+    except Exception as e:
+        print("\nCould not create the virtual Xbox controller: %s" % e)
+    if sys.platform != "win32":
+        print("The virtual controller only works on Windows.")
+    else:
+        msi = vigembus_installer()
+        print("It needs the free ViGEmBus driver (https://github.com/nefarius/ViGEmBus).")
+        if msi and ask("Install the driver now? [Y/n] "):
+            subprocess.call(["msiexec", "/i", msi])
+            try:
+                return GamepadOutput()
+            except Exception as e:
+                print("Still couldn't create it (%s). You may need to restart your PC." % e)
+    if ask("Use keyboard mode instead? [Y/n] "):
+        return KeysOutput()
+    pause_before_exit()
+    sys.exit(1)
+
+
+def selftest():
+    """Used by the release build to prove the packaged app is complete."""
+    import aiohttp.web  # noqa: F401
+    import cryptography.x509  # noqa: F401
+    import pynput.keyboard  # noqa: F401
+    import urllib.request  # noqa: F401
+    if sys.platform == "win32":
+        import vgamepad  # noqa: F401  (loads ViGEmClient.dll)
+        assert vigembus_installer(), "ViGEmBus installer missing from the bundle"
+    ensure_cert("127.0.0.1")
+    assert parse_version("v1.10.0") > parse_version("1.9.9")
+    print("selftest ok (v%s)" % __version__)
+
+
 def main():
     p = argparse.ArgumentParser(description="Use your phone as a tilt steering wheel for your PC.")
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--gamepad", action="store_true", help="virtual Xbox 360 controller (the default)")
     mode.add_argument("--keys", action="store_true", help="keyboard mode (A/D/W/S) instead of a virtual gamepad")
     mode.add_argument("--test", action="store_true", help="just print the phone's input")
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help="port to serve on (default %d)" % DEFAULT_PORT)
     p.add_argument("--host", default="0.0.0.0", help="address to bind (default 0.0.0.0)")
+    p.add_argument("--no-update-check", action="store_true", help="don't check GitHub for a newer version")
+    p.add_argument("--version", action="version", version="Phone Steering Wheel v%s" % __version__)
+    p.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--just-updated", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--finish-update", metavar="DIR", help=argparse.SUPPRESS)
+    p.add_argument("rest", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     args = p.parse_args()
 
-    mode_name = "test" if args.test else "keys" if args.keys else "gamepad"
+    if args.finish_update:
+        rest = args.rest[1:] if args.rest[:1] == ["--"] else args.rest
+        finish_update(args.finish_update, rest)
+    if args.selftest:
+        selftest()
+        return
+
+    print("Phone Steering Wheel v%s" % __version__)
+    remove_staging_folder()
+    if args.just_updated:
+        print("Updated to v%s." % __version__)
+    elif not args.no_update_check:
+        check_for_update()
+
+    if args.test:
+        mode_name = "test"
+    elif args.keys:
+        mode_name = "keys"
+    elif args.gamepad or not FROZEN:
+        mode_name = "gamepad"
+    else:
+        mode_name = choose_mode()  # double-clicked app: ask
     check_dependencies(mode_name)
 
     if mode_name == "gamepad":
-        try:
-            output = GamepadOutput()
-        except Exception as e:  # ViGEmBus driver missing, not Windows, ...
-            print("Could not create the virtual controller: %s" % e)
-            print("vgamepad needs Windows and the ViGEmBus driver (installed with vgamepad).")
-            print("Try --keys for keyboard mode, or --test to just see the input.")
-            sys.exit(1)
+        if FROZEN:
+            output = make_gamepad()
+        else:
+            try:
+                output = GamepadOutput()
+            except Exception as e:  # ViGEmBus driver missing, not Windows, ...
+                print("Could not create the virtual controller: %s" % e)
+                print("vgamepad needs Windows and the ViGEmBus driver (installed with vgamepad).")
+                print("Try --keys for keyboard mode, or --test to just see the input.")
+                sys.exit(1)
     elif mode_name == "keys":
         output = KeysOutput()
     else:
@@ -418,6 +754,7 @@ def main():
     except OSError as e:
         print("\nCould not start the server: %s" % e)
         print("Is something else already using port %d? Try --port." % args.port)
+        pause_before_exit()
         sys.exit(1)
 
 
@@ -679,4 +1016,12 @@ PAGE = r"""<!DOCTYPE html>
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        pause_before_exit()
+        sys.exit(1)
