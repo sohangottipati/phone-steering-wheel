@@ -1,0 +1,4 @@
+aiohttp
+cryptography
+vgamepad ; sys_platform == "win32"
+pynput

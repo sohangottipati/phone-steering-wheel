@@ -1,0 +1,6 @@
+# Generated per-machine HTTPS certificate + private key: never commit these
+tilt_cert_*.pem
+tilt_key_*.pem
+__pycache__/
+*.pyc
+.venv/
