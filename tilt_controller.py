@@ -706,8 +706,13 @@ def selftest():
         try:
             pad = GamepadOutput()
         except RuntimeError as e:
-            assert "BUS_NOT_FOUND" in str(e), e
-            print("vgamepad loads (ViGEmBus driver not installed here)")
+            if "BUS_NOT_FOUND" in str(e):
+                print("vgamepad loads (ViGEmBus driver not installed here)")
+            elif "TARGET_NOT_PLUGGED_IN" in str(e):
+                # Cloud build machines have the driver but can't plug in devices.
+                print("vgamepad reached the ViGEmBus driver (this machine can't plug in devices)")
+            else:
+                raise
         else:
             pad.apply({"x": 0.5, "y": 0.0, "lt": 0.0, "rt": 1.0, "buttons": frozenset(["A"])})
             pad.reset()
