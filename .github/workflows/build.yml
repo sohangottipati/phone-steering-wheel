@@ -40,16 +40,29 @@ jobs:
             exit 1
           fi
 
-      # PyInstaller is installed from source with its bootloader compiled here.
-      # The prebuilt bootloader is shared by every PyInstaller app, including
-      # malware, so antivirus engines often flag it; a fresh one avoids that.
-      - name: Install dependencies + PyInstaller (own bootloader)
-        env:
-          PYINSTALLER_COMPILE_BOOTLOADER: "1"
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip wheel
           python -m pip install aiohttp cryptography pynput vgamepad
-          python -m pip install --no-binary pyinstaller pyinstaller
+
+      # PyInstaller's prebuilt bootloader (the small launcher .exe) is shared
+      # by every PyInstaller app, including malware, so antivirus engines often
+      # flag it. Compile our own from PyInstaller's source and prove it differs.
+      - name: Install PyInstaller with a freshly compiled bootloader
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip download --no-deps --no-binary :all: pyinstaller -d pyi-src
+          python -m pip download --no-deps --only-binary :all: pyinstaller -d pyi-wheel
+          tar -xzf pyi-src/pyinstaller-*.tar.gz -C pyi-src
+          src=$(ls -d pyi-src/pyinstaller-*/)
+          (cd "$src/bootloader" && python ./waf all --target-arch=64bit)
+          python -m pip install "$src"
+          stock=$(python -c "import zipfile,glob,hashlib; z=zipfile.ZipFile(glob.glob('pyi-wheel/*.whl')[0]); print(hashlib.sha256(z.read('PyInstaller/bootloader/Windows-64bit-intel/run.exe')).hexdigest())")
+          ours=$(python -c "import PyInstaller,os,hashlib; print(hashlib.sha256(open(os.path.join(os.path.dirname(PyInstaller.__file__),'bootloader','Windows-64bit-intel','run.exe'),'rb').read()).hexdigest())")
+          echo "stock bootloader: $stock"
+          echo "our bootloader:   $ours"
+          if [ "$stock" = "$ours" ]; then echo "::error::Bootloader was not recompiled"; exit 1; fi
 
       - name: Build (folder app, no UPX, with version info)
         run: |
@@ -57,12 +70,26 @@ jobs:
           pyinstaller --noconfirm --clean --onedir --console --noupx `
             --name PhoneSteeringWheel `
             --version-file packaging/version_info.txt `
-            --collect-all vgamepad `
+            --collect-data vgamepad `
+            --hidden-import vgamepad `
             --hidden-import pynput.keyboard._win32 `
             --hidden-import pynput.mouse._win32 `
             tilt_controller.py
 
-      - name: Self-test the packaged app
+      - name: Self-test the packaged app (without the driver)
+        run: dist\PhoneSteeringWheel\PhoneSteeringWheel.exe --selftest
+
+      # Install the ViGEmBus driver on the build machine (only here, not in
+      # the app) so the self-test can create and drive a real virtual pad.
+      - name: Install ViGEmBus driver for testing
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem -Recurse dist\PhoneSteeringWheel -Filter ViGEmBusSetup_x64.msi | Select-Object -First 1
+          $p = Start-Process msiexec -ArgumentList "/i `"$($msi.FullName)`" /qn /norestart" -Wait -PassThru
+          Write-Host "msiexec exit code: $($p.ExitCode)"
+
+      - name: Self-test the packaged app (with the driver)
         run: dist\PhoneSteeringWheel\PhoneSteeringWheel.exe --selftest
 
       - name: Scan with Microsoft Defender

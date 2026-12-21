@@ -694,14 +694,24 @@ def selftest():
     import pynput.keyboard  # noqa: F401
     import urllib.request  # noqa: F401
     if sys.platform == "win32":
-        # Don't import vgamepad here: that needs the driver, which build
-        # machines don't have. Check its files made it into the bundle.
         base = vgamepad_dir()
         assert base, "vgamepad missing from the bundle"
         arch = "x64" if sys.maxsize > 2 ** 32 else "x86"
         dll = os.path.join(base, "win", "vigem", "client", arch, "ViGEmClient.dll")
         assert os.path.exists(dll), "ViGEmClient.dll missing from the bundle"
         assert vigembus_installer(), "ViGEmBus installer missing from the bundle"
+        # Create a real virtual controller. Without the driver, the only
+        # acceptable failure is the driver's own "bus not found" error, which
+        # still proves vgamepad's code and DLL are bundled and load.
+        try:
+            pad = GamepadOutput()
+        except RuntimeError as e:
+            assert "BUS_NOT_FOUND" in str(e), e
+            print("vgamepad loads (ViGEmBus driver not installed here)")
+        else:
+            pad.apply({"x": 0.5, "y": 0.0, "lt": 0.0, "rt": 1.0, "buttons": frozenset(["A"])})
+            pad.reset()
+            print("virtual Xbox controller created and driven OK")
     ensure_cert("127.0.0.1")
     assert parse_version("v1.10.0") > parse_version("1.9.9")
     print("selftest ok (v%s)" % __version__)
