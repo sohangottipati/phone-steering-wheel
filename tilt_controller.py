@@ -641,15 +641,25 @@ def choose_mode():
             return {"1": "gamepad", "2": "keys", "3": "test"}[choice]
 
 
+def vgamepad_dir():
+    """vgamepad's package folder, found WITHOUT importing it: importing
+    vgamepad connects to the ViGEmBus driver and fails if it's missing."""
+    if FROZEN and hasattr(sys, "_MEIPASS"):
+        path = os.path.join(sys._MEIPASS, "vgamepad")
+        return path if os.path.isdir(path) else None
+    spec = importlib.util.find_spec("vgamepad")
+    if spec and spec.submodule_search_locations:
+        return list(spec.submodule_search_locations)[0]
+    return None
+
+
 def vigembus_installer():
     """The ViGEmBus driver installer that ships inside the vgamepad package."""
-    try:
-        import vgamepad
-    except Exception:
+    base = vgamepad_dir()
+    if not base:
         return None
     arch = "x64" if sys.maxsize > 2 ** 32 else "x86"
-    msi = os.path.join(os.path.dirname(vgamepad.__file__), "win", "vigem", "install", arch,
-                       "ViGEmBusSetup_%s.msi" % arch)
+    msi = os.path.join(base, "win", "vigem", "install", arch, "ViGEmBusSetup_%s.msi" % arch)
     return msi if os.path.exists(msi) else None
 
 
@@ -684,7 +694,13 @@ def selftest():
     import pynput.keyboard  # noqa: F401
     import urllib.request  # noqa: F401
     if sys.platform == "win32":
-        import vgamepad  # noqa: F401  (loads ViGEmClient.dll)
+        # Don't import vgamepad here: that needs the driver, which build
+        # machines don't have. Check its files made it into the bundle.
+        base = vgamepad_dir()
+        assert base, "vgamepad missing from the bundle"
+        arch = "x64" if sys.maxsize > 2 ** 32 else "x86"
+        dll = os.path.join(base, "win", "vigem", "client", arch, "ViGEmClient.dll")
+        assert os.path.exists(dll), "ViGEmClient.dll missing from the bundle"
         assert vigembus_installer(), "ViGEmBus installer missing from the bundle"
     ensure_cert("127.0.0.1")
     assert parse_version("v1.10.0") > parse_version("1.9.9")

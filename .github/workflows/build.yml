@@ -1,11 +1,15 @@
 name: Build Windows app
 
-# Every push builds and tests the app. Pushing a tag like v1.2.3 also
-# publishes a GitHub Release, which is what the app's update check looks at.
+# Every push builds and tests the app. Pushing a tag like v1.2.3, or
+# publishing a release with such a tag on GitHub's website, also attaches
+# PhoneSteeringWheel-windows.zip to that release. The app's update check
+# looks at the latest release.
 on:
   push:
     branches: [main]
     tags: ["v*"]
+  release:
+    types: [published]
   pull_request:
   workflow_dispatch:
 
@@ -135,7 +139,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" PhoneSteeringWheel-windows.zip \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Phone Steering Wheel $GITHUB_REF_NAME" \
-            --generate-notes
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" PhoneSteeringWheel-windows.zip \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" PhoneSteeringWheel-windows.zip \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Phone Steering Wheel $GITHUB_REF_NAME" \
+              --generate-notes
+          fi
