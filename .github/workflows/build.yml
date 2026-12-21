@@ -1,13 +1,15 @@
-name: Build Windows app
+name: Build PhoneSteeringWheelSetup.exe
 
-# Every push builds and tests the app. Pushing a tag like v1.2.3, or
-# publishing a release with such a tag on GitHub's website, also attaches
-# PhoneSteeringWheel-windows.zip to that release. The app's update check
-# looks at the latest release.
+# Every push builds and tests the installer (download it from the run's
+# Artifacts). Publishing a GitHub Release (Releases -> Draft a new release ->
+# tag like v1.2.3 -> Publish) stamps the tag's version into the app, builds
+# it, and attaches PhoneSteeringWheelSetup.exe to that release. The download
+# button on sohan.website/wheel/download, and the in-app updater, use the
+# latest one:
+#   https://github.com/sohangottipati/phone-steering-wheel/releases/latest/download/PhoneSteeringWheelSetup.exe
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   release:
     types: [published]
   pull_request:
@@ -15,35 +17,33 @@ on:
 
 permissions:
   contents: write
+  actions: read   # SignPath reads the job and downloads the artifact to sign
+
+# Code signing with SignPath (see CODE_SIGNING.md). Release builds are signed
+# once the repo has the secret SIGNPATH_API_TOKEN and the variable
+# SIGNPATH_ORGANIZATION_ID; until then, and for every other build, the steps
+# below are skipped and the build is unsigned.
+env:
+  SIGN: ${{ github.event_name == 'release' && secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+  SIGNPATH_PROJECT: ${{ vars.SIGNPATH_PROJECT_SLUG || 'phone-steering-wheel' }}
+  SIGNPATH_POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+  # vgamepad's installer would otherwise try to install the driver on the build machine
+  VGAMEPAD_SKIP_VIGEMBUS_INSTALL: "true"
 
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 30
-    env:
-      # vgamepad's installer would otherwise try to install the driver on the build machine
-      VGAMEPAD_SKIP_VIGEMBUS_INSTALL: "true"
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
-
-      - name: Tag must match __version__
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
-        run: |
-          v=$(python tilt_controller.py --version | awk '{print $NF}')
-          if [ "$v" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME doesn't match __version__ ($v). Bump __version__ first."
-            exit 1
-          fi
+          python-version: '3.13'
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip wheel
-          python -m pip install aiohttp cryptography pynput vgamepad
+          python -m pip install --upgrade pip wheel setuptools
+          python -m pip install -r requirements.txt
 
       # PyInstaller's prebuilt bootloader (the small launcher .exe) is shared
       # by every PyInstaller app, including malware, so antivirus engines often
@@ -58,39 +58,52 @@ jobs:
           src=$(ls -d pyi-src/pyinstaller-*/)
           (cd "$src/bootloader" && python ./waf all --target-arch=64bit)
           python -m pip install "$src"
-          stock=$(python -c "import zipfile,glob,hashlib; z=zipfile.ZipFile(glob.glob('pyi-wheel/*.whl')[0]); print(hashlib.sha256(z.read('PyInstaller/bootloader/Windows-64bit-intel/run.exe')).hexdigest())")
-          ours=$(python -c "import PyInstaller,os,hashlib; print(hashlib.sha256(open(os.path.join(os.path.dirname(PyInstaller.__file__),'bootloader','Windows-64bit-intel','run.exe'),'rb').read()).hexdigest())")
+          stock=$(python -c "import zipfile,glob,hashlib; z=zipfile.ZipFile(glob.glob('pyi-wheel/*.whl')[0]); print(hashlib.sha256(z.read('PyInstaller/bootloader/Windows-64bit-intel/runw.exe')).hexdigest())")
+          ours=$(python -c "import PyInstaller,os,hashlib; print(hashlib.sha256(open(os.path.join(os.path.dirname(PyInstaller.__file__),'bootloader','Windows-64bit-intel','runw.exe'),'rb').read()).hexdigest())")
           echo "stock bootloader: $stock"
           echo "our bootloader:   $ours"
           if [ "$stock" = "$ours" ]; then echo "::error::Bootloader was not recompiled"; exit 1; fi
 
-      - name: Build (folder app, no UPX, with version info)
-        run: |
-          python packaging/make_version_info.py packaging/version_info.txt
-          pyinstaller --noconfirm --clean --onedir --console --noupx `
-            --name PhoneSteeringWheel `
-            --version-file packaging/version_info.txt `
-            --collect-data vgamepad `
-            --hidden-import vgamepad `
-            --hidden-import pynput.keyboard._win32 `
-            --hidden-import pynput.mouse._win32 `
-            tilt_controller.py
-
-      - name: Self-test the packaged app (without the driver)
-        run: dist\PhoneSteeringWheel\PhoneSteeringWheel.exe --selftest
-
-      # Install the ViGEmBus driver on the build machine (only here, not in
-      # the app) so the self-test can create and drive a real virtual pad.
-      - name: Install ViGEmBus driver for testing
-        continue-on-error: true
+      - name: Install Inno Setup if missing
         shell: pwsh
         run: |
-          $msi = Get-ChildItem -Recurse dist\PhoneSteeringWheel -Filter ViGEmBusSetup_x64.msi | Select-Object -First 1
-          $p = Start-Process msiexec -ArgumentList "/i `"$($msi.FullName)`" /qn /norestart" -Wait -PassThru
-          Write-Host "msiexec exit code: $($p.ExitCode)"
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
 
-      - name: Self-test the packaged app (with the driver)
-        run: dist\PhoneSteeringWheel\PhoneSteeringWheel.exe --selftest
+      - name: Stamp the release version
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: python packaging/stamp_version.py
+
+      - name: Smoke test the server from source
+        shell: pwsh
+        run: |
+          $p = Start-Process python -ArgumentList 'tilt_controller.py','--test','--no-update-check','--port','8799' -PassThru -WindowStyle Hidden
+          Start-Sleep 5
+          $r = Invoke-WebRequest "https://127.0.0.1:8799/" -SkipCertificateCheck -UseBasicParsing
+          Stop-Process $p.Id
+          if ($r.StatusCode -ne 200 -or $r.Content -notmatch 'Steering Wheel') { throw 'server did not serve the phone page' }
+          Remove-Item tilt_cert_*.pem, tilt_key_*.pem
+
+      - name: Build the app
+        run: python packaging/build.py app
+
+      - name: Self-test the packaged app
+        shell: pwsh
+        run: |
+          function Test-App($label) {
+            $p = Start-Process dist\PhoneSteeringWheel\PhoneSteeringWheel.exe -ArgumentList '--selftest' -Wait -PassThru
+            Write-Host "--- selftest ($label), exit code $($p.ExitCode)"
+            Get-Content "$env:LOCALAPPDATA\PhoneSteeringWheel\selftest.log" | Write-Host
+            if ($p.ExitCode -ne 0) { throw "selftest failed ($label)" }
+          }
+          Test-App 'without the driver'
+          # Install the ViGEmBus driver on the build machine (only here) so the
+          # self-test reaches the real driver too.
+          $msi = Get-ChildItem -Recurse dist\PhoneSteeringWheel -Filter ViGEmBusSetup_x64.msi | Select-Object -First 1
+          $i = Start-Process msiexec -ArgumentList "/i `"$($msi.FullName)`" /qn /norestart" -Wait -PassThru
+          Write-Host "ViGEmBus install exit code: $($i.ExitCode)"
+          Test-App 'with the driver'
 
       - name: Scan with Microsoft Defender
         shell: pwsh
@@ -107,71 +120,104 @@ jobs:
           if ($code -ne 0) { Write-Host "::warning::Defender scan couldn't run (exit $code); skipped." }
           exit 0
 
+      - name: Upload the unsigned app for signing
+        if: env.SIGN == 'true'
+        id: unsigned-app
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoneSteeringWheel-app-unsigned
+          path: dist/PhoneSteeringWheel/
+      - name: Sign PhoneSteeringWheel.exe with SignPath
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ env.SIGNPATH_PROJECT }}
+          signing-policy-slug: ${{ env.SIGNPATH_POLICY }}
+          artifact-configuration-slug: app
+          github-artifact-id: ${{ steps.unsigned-app.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: dist/PhoneSteeringWheel-signed
+      - name: Use the signed app
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force dist\PhoneSteeringWheel
+          Move-Item dist\PhoneSteeringWheel-signed dist\PhoneSteeringWheel
+          $sig = Get-AuthenticodeSignature dist\PhoneSteeringWheel\PhoneSteeringWheel.exe
+          Write-Host "PhoneSteeringWheel.exe: $($sig.Status) $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw 'PhoneSteeringWheel.exe is not validly signed' }
+
+      - name: Build the installer
+        run: python packaging/build.py installer
+
+      - name: Upload the unsigned installer for signing
+        if: env.SIGN == 'true'
+        id: unsigned-setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoneSteeringWheelSetup-unsigned
+          path: dist/PhoneSteeringWheelSetup.exe
+      - name: Sign PhoneSteeringWheelSetup.exe with SignPath
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ env.SIGNPATH_PROJECT }}
+          signing-policy-slug: ${{ env.SIGNPATH_POLICY }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.unsigned-setup.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: dist/signed
+      - name: Use the signed installer
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          Move-Item -Force dist\signed\PhoneSteeringWheelSetup.exe dist\PhoneSteeringWheelSetup.exe
+          $sig = Get-AuthenticodeSignature dist\PhoneSteeringWheelSetup.exe
+          Write-Host "PhoneSteeringWheelSetup.exe: $($sig.Status) $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw 'PhoneSteeringWheelSetup.exe is not validly signed' }
+
+      - name: Install it silently and check the app starts
+        shell: pwsh
+        run: |
+          # Wait for the installer itself only: -Wait would also wait for the
+          # app it launches, which keeps running.
+          $setup = Start-Process dist\PhoneSteeringWheelSetup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru
+          if (-not $setup.WaitForExit(180000)) { throw 'installer did not finish' }
+          if ($setup.ExitCode -ne 0) { throw "installer exit code $($setup.ExitCode)" }
+          $exe = "$env:LOCALAPPDATA\Programs\Phone Steering Wheel\PhoneSteeringWheel.exe"
+          if (-not (Test-Path $exe)) { throw "not installed at $exe" }
+          (Get-Item $exe).VersionInfo | Format-List ProductName, ProductVersion, CompanyName
+          if (-not (Get-Process PhoneSteeringWheel -ErrorAction SilentlyContinue)) { Start-Process $exe }
+          $ok = $false
+          foreach ($i in 1..20) {
+            Start-Sleep 2
+            try {
+              $r = Invoke-WebRequest "https://127.0.0.1:8765/" -SkipCertificateCheck -UseBasicParsing
+              if ($r.Content -match 'Steering Wheel') { $ok = $true; break }
+            } catch { }
+          }
+          Get-Process PhoneSteeringWheel -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (-not $ok) { throw 'the installed app did not start its server' }
+          Write-Host 'Installed app started and is serving the phone page.'
+          $un = "$env:LOCALAPPDATA\Programs\Phone Steering Wheel\unins000.exe"
+          $u = Start-Process $un -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru
+          if (-not $u.WaitForExit(120000)) { throw 'uninstaller did not finish' }
+          Start-Sleep 3
+          if (Test-Path $exe) { throw 'uninstall left the app behind' }
+          Write-Host 'Uninstalled cleanly.'
+
       - uses: actions/upload-artifact@v4
         with:
-          name: app-unsigned
-          path: dist/PhoneSteeringWheel
-          if-no-files-found: error
-
-  # Optional code signing with Microsoft Trusted Signing (Azure Artifact
-  # Signing). Signed apps don't get the "unknown publisher" SmartScreen
-  # warning. Runs only once the repository variables and secrets listed in
-  # the README are set; until then releases are unsigned.
-  sign:
-    needs: build
-    if: vars.TRUSTED_SIGNING_ACCOUNT != ''
-    runs-on: windows-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: app-unsigned
-          path: dist/PhoneSteeringWheel
-
-      - uses: azure/trusted-signing-action@v0
-        with:
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
-          endpoint: ${{ vars.TRUSTED_SIGNING_ENDPOINT }}
-          trusted-signing-account-name: ${{ vars.TRUSTED_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ vars.TRUSTED_SIGNING_PROFILE }}
-          files-folder: dist/PhoneSteeringWheel
-          files-folder-filter: exe
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: app-signed
-          path: dist/PhoneSteeringWheel
-          if-no-files-found: error
-
-  release:
-    needs: [build, sign]
-    if: >-
-      always() && startsWith(github.ref, 'refs/tags/v') &&
-      needs.build.result == 'success' && needs.sign.result != 'failure'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ needs.sign.result == 'success' && 'app-signed' || 'app-unsigned' }}
-          path: dist/PhoneSteeringWheel
-
-      - name: Zip
-        run: cd dist && zip -r -9 ../PhoneSteeringWheel-windows.zip PhoneSteeringWheel
-
-      - name: Publish release
+          name: PhoneSteeringWheelSetup
+          path: dist/PhoneSteeringWheelSetup.exe
+      - name: Attach to the release
+        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" PhoneSteeringWheel-windows.zip \
-              --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" PhoneSteeringWheel-windows.zip \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Phone Steering Wheel $GITHUB_REF_NAME" \
-              --generate-notes
-          fi
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/PhoneSteeringWheelSetup.exe --clobber --repo "${{ github.repository }}"

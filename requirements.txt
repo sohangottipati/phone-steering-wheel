@@ -1,4 +1,5 @@
 aiohttp
 cryptography
-vgamepad ; sys_platform == "win32"
 pynput
+qrcode
+vgamepad ; sys_platform == "win32"

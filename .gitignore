@@ -1,12 +1,14 @@
-# Generated per-machine HTTPS certificate + private key: never commit these
+# private, per-PC files (the HTTPS certificate's private key above all)
 tilt_cert_*.pem
 tilt_key_*.pem
-__pycache__/
-*.pyc
-.venv/
-
-# PyInstaller build output
+settings.txt
+selftest.log
+# build output
 build/
 dist/
 *.spec
-packaging/version_info.txt
+pyi-src/
+pyi-wheel/
+__pycache__/
+*.pyc
+.venv/

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath artifact configuration "app": paste into SignPath (project
+     phone-steering-wheel -> Artifact configurations -> slug "app"). The GitHub artifact
+     arrives as a zip of dist/PhoneSteeringWheel/; this signs PhoneSteeringWheel.exe in it. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="PhoneSteeringWheel.exe">
+      <authenticode-sign/>
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

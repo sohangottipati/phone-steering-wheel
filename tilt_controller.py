@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """
-Phone Steering Wheel for PC
-===========================
+Phone Steering Wheel: the engine.
 
-Turns an (old) phone's motion sensor into a steering wheel for your PC.
-The phone just opens a web page served by this script; no app to install.
+Turns an (old) phone's motion sensor into a steering wheel for your PC. The
+phone opens a web page this serves; no app to install on the phone.
+
+Most people use the window app ("Phone Steering Wheel.pyw", installed by
+PhoneSteeringWheelSetup.exe). This file is the engine it runs, and also works
+on its own from a terminal:
 
     python tilt_controller.py           # virtual Xbox 360 controller (vgamepad + ViGEmBus, Windows)
     python tilt_controller.py --keys    # keyboard mode: A/D steer, W/S gas/brake (pynput)
     python tilt_controller.py --test    # print the phone's input only
-
-Or download PhoneSteeringWheel.exe from the GitHub Releases page and
-double-click it. On launch it checks GitHub for a newer release and can
-update itself in place.
 
 The page is served over HTTPS with an auto-generated self-signed certificate,
 because browsers only hand out motion-sensor data to secure pages. Accept the
@@ -29,23 +28,28 @@ import math
 import os
 import socket
 import ssl
-import subprocess
 import sys
+import threading
 import time
 
-__version__ = "1.0.0"  # must match the release tag (vX.Y.Z); CI checks this
+VERSION = "1.1.0"  # release builds set this from the release tag (packaging/stamp_version.py)
 
+APP_NAME = "Phone Steering Wheel"
 GITHUB_REPO = "sohangottipati/phone-steering-wheel"
-ZIP_ASSET = "PhoneSteeringWheel-windows.zip"
-FROZEN = getattr(sys, "frozen", False)  # True when running as the packaged .exe
+FROZEN = getattr(sys, "frozen", False)  # True when running as the packaged app
 HERE = os.path.dirname(os.path.abspath(__file__))
+# Files bundled with the app (icon); next to this file when run from source.
+BUNDLE = getattr(sys, "_MEIPASS", HERE)
 DEFAULT_PORT = 8765
+
+# Every value the phone sends is checked against these.
+BUTTONS = ("A", "B", "X", "Y", "LB", "RB", "START", "BACK")
+WATCHDOG_SECONDS = 0.5  # no message for this long -> controller goes neutral
 
 
 def data_dir():
-    """Where generated files (the HTTPS certificate) live. Next to the script
-    when run from source; a per-user folder for the packaged app, so it works
-    even if the .exe sits somewhere read-only."""
+    """Where generated files (HTTPS certificate, settings) live: next to the
+    script when run from source, %LOCALAPPDATA%\\PhoneSteeringWheel when installed."""
     if not FROZEN:
         return HERE
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
@@ -54,236 +58,16 @@ def data_dir():
     return path
 
 
-def ask(question, default=True):
-    """Yes/no prompt. Returns the default when there's no one to ask."""
-    if not sys.stdin or not sys.stdin.isatty():
-        return default
-    try:
-        answer = input(question).strip().lower()
-    except EOFError:
-        return default
-    if not answer:
-        return default
-    return answer.startswith("y")
-
-# Every value the phone sends is checked against these.
-BUTTONS = ("A", "B", "X", "Y", "LB", "RB", "START", "BACK")
-WATCHDOG_SECONDS = 0.5  # no message for this long -> controller goes neutral
-
-
-# ---------------------------------------------------------------------------
-# Dependency check (runs BEFORE the link is printed, so a missing package
-# fails loudly instead of the phone just timing out).
-# ---------------------------------------------------------------------------
-
-def check_dependencies(mode):
-    if FROZEN:  # everything is bundled into the .exe
-        return
+def missing_packages(mode):
+    """Python packages this mode needs that aren't installed (always none when packaged)."""
+    if FROZEN:
+        return []
     needed = ["aiohttp", "cryptography"]
     if mode == "gamepad":
         needed.append("vgamepad")
     elif mode == "keys":
         needed.append("pynput")
-    missing = [m for m in needed if importlib.util.find_spec(m) is None]
-    if missing:
-        print("Missing Python package(s): " + ", ".join(missing))
-        print("Install them into THIS Python with:")
-        print("    \"%s\" -m pip install %s" % (sys.executable, " ".join(missing)))
-        print("(Using 'python -m pip' avoids installing into a different Python"
-              " than the one running this script.)")
-        sys.exit(1)
-
-
-# ---------------------------------------------------------------------------
-# Update check. On launch, ask GitHub for the latest release. If it's newer:
-#   - packaged app: download the new zip, check its SHA-256, and let the
-#     new copy replace this one (see install_update / finish_update).
-#   - running from source: say so and point at the release page.
-# Any network problem just prints a note; the app still starts.
-# ---------------------------------------------------------------------------
-
-def parse_version(text):
-    """'v1.2.3' -> (1, 2, 3). Anything after the digits of a part is ignored."""
-    parts = []
-    for piece in str(text).strip().lstrip("vV").split(".")[:3]:
-        digits = ""
-        for ch in piece:
-            if not ch.isdigit():
-                break
-            digits += ch
-        parts.append(int(digits or 0))
-    while len(parts) < 3:
-        parts.append(0)
-    return tuple(parts)
-
-
-def fetch_latest_release(timeout=4):
-    import urllib.request
-    req = urllib.request.Request(
-        "https://api.github.com/repos/%s/releases/latest" % GITHUB_REPO,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "PhoneSteeringWheel/%s" % __version__,
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.load(resp)
-
-
-def download_asset(asset, dest):
-    """Download a release asset to dest, verifying size and SHA-256 (GitHub
-    publishes a digest for every release asset)."""
-    import hashlib
-    import urllib.request
-    url = asset["browser_download_url"]
-    expected_size = asset.get("size")
-    digest = asset.get("digest") or ""
-    expected_sha = digest.split(":", 1)[1].lower() if digest.startswith("sha256:") else None
-
-    req = urllib.request.Request(url, headers={"User-Agent": "PhoneSteeringWheel/%s" % __version__})
-    sha = hashlib.sha256()
-    done = 0
-    with urllib.request.urlopen(req, timeout=30) as resp, open(dest, "wb") as out:
-        while True:
-            chunk = resp.read(256 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
-            sha.update(chunk)
-            done += len(chunk)
-            if expected_size:
-                sys.stdout.write("\r  downloading... %d%%" % (done * 100 // expected_size))
-                sys.stdout.flush()
-    sys.stdout.write("\n")
-    if expected_size and done != expected_size:
-        raise IOError("download incomplete (%d of %d bytes)" % (done, expected_size))
-    if expected_sha and sha.hexdigest() != expected_sha:
-        raise IOError("download is corrupted (SHA-256 mismatch)")
-
-
-APP_EXE = "PhoneSteeringWheel.exe"
-
-
-def app_dir():
-    return os.path.dirname(os.path.abspath(sys.executable))
-
-
-def update_dir():
-    return os.path.join(data_dir(), "update")
-
-
-def launch(exe, args):
-    env = dict(os.environ)
-    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # don't inherit this process's bundle state
-    subprocess.Popen([exe] + args, env=env, cwd=os.path.dirname(exe))
-
-
-def install_update(asset):
-    """Download the new version's zip, unpack it to a staging folder and start
-    it there with --finish-update. Windows locks a running app's files, so the
-    NEW copy waits for this one to exit, then copies itself over the install."""
-    import shutil
-    import zipfile
-    staging = update_dir()
-    shutil.rmtree(staging, ignore_errors=True)
-    os.makedirs(staging)
-    zip_path = os.path.join(staging, "update.zip")
-    download_asset(asset, zip_path)
-    unpacked = os.path.join(staging, "app")
-    with zipfile.ZipFile(zip_path) as z:
-        for name in z.namelist():  # refuse anything that would escape the folder
-            target = os.path.abspath(os.path.join(unpacked, name))
-            if not target.startswith(os.path.abspath(unpacked) + os.sep):
-                raise IOError("bad path in update: %s" % name)
-        z.extractall(unpacked)
-    new_exe = None
-    for root, _dirs, files in os.walk(unpacked):
-        if APP_EXE in files:
-            new_exe = os.path.join(root, APP_EXE)
-            break
-    if new_exe is None:
-        raise IOError("%s not found in the update" % APP_EXE)
-    with open(new_exe, "rb") as f:
-        if f.read(2) != b"MZ":
-            raise IOError("update does not contain a Windows program")
-    print("Installing the update...")
-    launch(new_exe, ["--finish-update", app_dir(), "--"] + sys.argv[1:])
-    sys.exit(0)
-
-
-def finish_update(target_dir, passthrough):
-    """Runs from the staging folder: copy this new version over the old
-    install (retrying until the old copy has exited), then start it."""
-    import shutil
-    source = app_dir()
-    deadline = time.time() + 60
-    while True:
-        try:
-            shutil.copytree(source, target_dir, dirs_exist_ok=True)
-            break
-        except (OSError, shutil.Error) as e:
-            if time.time() > deadline:
-                print("Couldn't finish the update: %s" % e)
-                print("Your old version is still in %s." % target_dir)
-                print("You can also download the new version manually from")
-                print("https://github.com/%s/releases/latest" % GITHUB_REPO)
-                pause_before_exit()
-                sys.exit(1)
-            time.sleep(0.5)
-    args = [a for a in passthrough if a != "--just-updated"]
-    launch(os.path.join(target_dir, APP_EXE), args + ["--just-updated"])
-    sys.exit(0)
-
-
-def remove_staging_folder():
-    """After an update, the old staging copy is no longer needed."""
-    if FROZEN and os.path.isdir(update_dir()):
-        here = os.path.abspath(app_dir())
-        if not here.startswith(os.path.abspath(update_dir())):
-            import shutil
-            shutil.rmtree(update_dir(), ignore_errors=True)
-
-
-def check_for_update():
-    print("Checking for updates...", end=" ")
-    sys.stdout.flush()
-    try:
-        release = fetch_latest_release()
-    except Exception as e:
-        if getattr(e, "code", None) == 404:
-            print("no published release found. Starting anyway.")
-        else:
-            reason = getattr(e, "code", None) or getattr(e, "reason", None) or e
-            print("couldn't reach GitHub (%s). Starting anyway." % reason)
-        return
-    latest = release.get("tag_name", "")
-    if parse_version(latest) <= parse_version(__version__):
-        print("you have the latest version (v%s)." % __version__)
-        return
-
-    page = release.get("html_url") or "https://github.com/%s/releases/latest" % GITHUB_REPO
-    print("\n\n  A new version is available: %s (you have v%s)" % (latest, __version__))
-    notes = (release.get("body") or "").strip().splitlines()
-    for line in notes[:8]:
-        print("    " + line)
-    print()
-    if not FROZEN:
-        print("  Get it with 'git pull' or from: %s\n" % page)
-        return
-    asset = None
-    for a in release.get("assets", []):
-        if a.get("name") == ZIP_ASSET:
-            asset = a
-    if asset is None:
-        print("  Download it from: %s\n" % page)
-        return
-    if not ask("  Update now? [Y/n] "):
-        print()
-        return
-    try:
-        install_update(asset)
-    except Exception as e:
-        print("  Update failed (%s). Starting the current version.\n" % e)
+    return [m for m in needed if importlib.util.find_spec(m) is None]
 
 
 # ---------------------------------------------------------------------------
@@ -520,126 +304,27 @@ class KeysOutput:
         self.reset()
 
 
+
+class SilentOutput:
+    """Sends nothing anywhere: the window's test mode, which just shows the input."""
+    name = "test (nothing sent to games)"
+
+    def apply(self, s):
+        pass
+
+    def reset(self):
+        pass
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+
 # ---------------------------------------------------------------------------
-# Server
+# ViGEmBus driver (needed by the virtual Xbox controller)
 # ---------------------------------------------------------------------------
-
-class Server:
-    def __init__(self, output):
-        self.output = output
-        self.active = None      # the phone currently in control
-        self.last_msg = 0.0
-        self.neutral = True
-
-    def go_neutral(self):
-        if not self.neutral:
-            self.output.reset()
-            self.neutral = True
-
-    async def index(self, request):
-        from aiohttp import web
-        return web.Response(text=PAGE, content_type="text/html",
-                            headers={"Cache-Control": "no-store"})
-
-    async def ws(self, request):
-        from aiohttp import web, WSMsgType
-        ws = web.WebSocketResponse(heartbeat=5.0, max_msg_size=1024)
-        await ws.prepare(request)
-        peer = request.remote
-        if self.active is not None and not self.active.closed:
-            print("\n[%s] took over from the previous phone" % peer)
-            self.go_neutral()
-        else:
-            print("\n[%s] phone connected" % peer)
-        self.active = ws
-        try:
-            async for msg in ws:
-                if msg.type != WSMsgType.TEXT or ws is not self.active:
-                    continue
-                state = parse_state(msg.data)
-                if state is None:
-                    continue
-                self.last_msg = time.monotonic()
-                self.neutral = False
-                self.output.apply(state)
-        finally:
-            if ws is self.active:
-                self.active = None
-                self.go_neutral()
-                print("\n[%s] phone disconnected -> controller reset to neutral" % peer)
-        return ws
-
-    async def watchdog(self):
-        while True:
-            await asyncio.sleep(0.1)
-            if not self.neutral and time.monotonic() - self.last_msg > WATCHDOG_SECONDS:
-                self.go_neutral()
-
-
-async def run(args, output):
-    from aiohttp import web
-
-    server = Server(output)
-    app = web.Application()
-    app.router.add_get("/", server.index)
-    app.router.add_get("/ws", server.ws)
-
-    ip = lan_ip()
-    cert_path, key_path = ensure_cert(ip)
-    ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-    ctx.load_cert_chain(cert_path, key_path)
-
-    runner = web.AppRunner(app, access_log=None)
-    await runner.setup()
-    site = web.TCPSite(runner, args.host, args.port, ssl_context=ctx)
-    await site.start()
-
-    output.start()
-    watchdog = asyncio.get_running_loop().create_task(server.watchdog())
-
-    print("=" * 60)
-    print(" Phone Steering Wheel  |  output: %s" % output.name)
-    print("=" * 60)
-    print(" On your phone (same Wi-Fi), open:")
-    print()
-    print("     https://%s:%d" % (ip, args.port))
-    print()
-    print(" The first time, accept the certificate warning")
-    print(" (Advanced -> Proceed). Ctrl+C here to quit.")
-    print("=" * 60)
-    try:
-        await asyncio.Event().wait()
-    finally:
-        watchdog.cancel()
-        output.stop()
-        await runner.cleanup()
-
-
-def pause_before_exit():
-    """A double-clicked app's window would vanish before you can read it."""
-    if FROZEN and sys.stdin and sys.stdin.isatty():
-        try:
-            input("\nPress Enter to close.")
-        except EOFError:
-            pass
-
-
-def choose_mode():
-    print()
-    print("How should the phone control this PC?")
-    print("  1) Virtual Xbox controller  (best for racing games)")
-    print("  2) Keyboard                 (A/D steer, W/S gas/brake)")
-    print("  3) Test                     (just show the phone's input)")
-    if not sys.stdin or not sys.stdin.isatty():
-        return "gamepad"
-    while True:
-        try:
-            choice = input("Choose 1-3 [1]: ").strip() or "1"
-        except EOFError:
-            return "gamepad"
-        if choice in ("1", "2", "3"):
-            return {"1": "gamepad", "2": "keys", "3": "test"}[choice]
-
 
 def vgamepad_dir():
     """vgamepad's package folder, found WITHOUT importing it: importing
@@ -663,32 +348,188 @@ def vigembus_installer():
     return msi if os.path.exists(msi) else None
 
 
-def make_gamepad():
-    """Create the virtual pad. If the ViGEmBus driver is missing, offer to
-    install it, then fall back to keyboard mode if that's not possible."""
+def vigembus_installed():
+    """True if the ViGEmBus driver service is registered (Windows only)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        winreg.CloseKey(winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\ViGEmBus"))
+        return True
+    except OSError:
+        return False
+
+
+class DriverMissing(Exception):
+    """The virtual controller needs the ViGEmBus driver, which isn't installed."""
+
+
+def make_output(mode):
+    """The output for a mode: 'gamepad', 'keys' or 'test' (silent).
+    Raises DriverMissing if the controller can't be created for lack of ViGEmBus."""
+    if mode == "keys":
+        return KeysOutput()
+    if mode == "test":
+        return SilentOutput()
     try:
         return GamepadOutput()
     except Exception as e:
-        print("\nCould not create the virtual Xbox controller: %s" % e)
-    if sys.platform != "win32":
-        print("The virtual controller only works on Windows.")
-    else:
-        msi = vigembus_installer()
-        print("It needs the free ViGEmBus driver (https://github.com/nefarius/ViGEmBus).")
-        if msi and ask("Install the driver now? [Y/n] "):
-            subprocess.call(["msiexec", "/i", msi])
+        if "BUS_NOT_FOUND" in str(e) or (sys.platform == "win32" and not vigembus_installed()):
+            raise DriverMissing(str(e))
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Server. Runs on its own thread so a window (or a terminal) can drive it.
+# ---------------------------------------------------------------------------
+
+class WheelServer:
+    """The HTTPS + WebSocket server.
+
+    on_event(kind, data) is called from the server thread with:
+      ("started", url)  ("clients", int)  ("log", str)  ("stopped", error_or_None)
+    The latest input from the phone is always in .latest (read it any time).
+    """
+
+    def __init__(self, output, port=DEFAULT_PORT, host="0.0.0.0", on_event=None):
+        self.output, self.port, self.host = output, port, host
+        self.on_event = on_event or (lambda kind, data: None)
+        self.ip = lan_ip()
+        self.url = "https://%s:%d" % (self.ip, port)
+        self.latest = dict(NEUTRAL)
+        self.connected = False
+        self.active = None      # the phone currently in control
+        self.peers = set()
+        self.last_msg = 0.0
+        self.neutral = True
+        self.loop = None
+        self.thread = None
+        self._halt = None
+
+    # -- control (any thread)
+    def start(self):
+        self.thread = threading.Thread(target=self._run, name="phone-steering-wheel", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        if self.loop and self._halt:
             try:
-                return GamepadOutput()
-            except Exception as e:
-                print("Still couldn't create it (%s). You may need to restart your PC." % e)
-    if ask("Use keyboard mode instead? [Y/n] "):
-        return KeysOutput()
-    pause_before_exit()
-    sys.exit(1)
+                self.loop.call_soon_threadsafe(self._halt.set)
+            except RuntimeError:
+                pass  # loop already closed
+        if self.thread:
+            self.thread.join(timeout=5)
+
+    def run_forever(self):
+        """Run on the calling thread until stopped (used by the terminal version)."""
+        self._run()
+
+    # -- internals (server thread)
+    def _emit(self, kind, data=None):
+        try:
+            self.on_event(kind, data)
+        except Exception:
+            pass
+
+    def _run(self):
+        error = None
+        try:
+            asyncio.run(self._main())
+        except OSError as e:
+            if getattr(e, "errno", None) in (98, 10048) or "address already in use" in str(e).lower():
+                error = "Port %d is already in use. Is Phone Steering Wheel already open?" % self.port
+            else:
+                error = "Could not start: %s" % e
+        except Exception as e:
+            error = "Could not start: %s" % e
+        self._emit("stopped", error)
+
+    def go_neutral(self):
+        self.latest = dict(NEUTRAL)
+        if not self.neutral:
+            self.output.reset()
+            self.neutral = True
+
+    async def _main(self):
+        from aiohttp import web
+        self.loop = asyncio.get_running_loop()
+        self._halt = asyncio.Event()
+
+        app = web.Application()
+        app.router.add_get("/", self._index)
+        app.router.add_get("/ws", self._ws)
+
+        cert_path, key_path = ensure_cert(self.ip)
+        ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain(cert_path, key_path)
+
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        try:
+            site = web.TCPSite(runner, self.host, self.port, ssl_context=ctx)
+            await site.start()
+            self.output.start()
+            self._emit("started", self.url)
+            while not self._halt.is_set():
+                try:
+                    await asyncio.wait_for(self._halt.wait(), 0.1)
+                except asyncio.TimeoutError:
+                    pass
+                if not self.neutral and time.monotonic() - self.last_msg > WATCHDOG_SECONDS:
+                    self.go_neutral()
+        finally:
+            for ws in list(self.peers):
+                await ws.close()
+            self.go_neutral()
+            self.output.stop()
+            await runner.cleanup()
+
+    async def _index(self, request):
+        from aiohttp import web
+        return web.Response(text=PAGE, content_type="text/html", headers={"Cache-Control": "no-store"})
+
+    async def _ws(self, request):
+        from aiohttp import web, WSMsgType
+        ws = web.WebSocketResponse(heartbeat=5.0, max_msg_size=1024)
+        await ws.prepare(request)
+        peer = request.remote
+        self.peers.add(ws)
+        if self.active is not None and not self.active.closed:
+            self._emit("log", "Phone %s took over from the previous phone" % peer)
+            self.go_neutral()
+        else:
+            self._emit("log", "Phone connected (%s)" % peer)
+        self.active = ws
+        self.connected = True
+        self._emit("clients", len(self.peers))
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT or ws is not self.active:
+                    continue
+                state = parse_state(msg.data)
+                if state is None:
+                    continue
+                self.last_msg = time.monotonic()
+                self.neutral = False
+                self.latest = state
+                self.output.apply(state)
+        finally:
+            self.peers.discard(ws)
+            if ws is self.active:
+                self.active = None
+                self.connected = False
+                self.go_neutral()
+                self._emit("log", "Phone disconnected (%s): controller back to neutral" % peer)
+            self._emit("clients", len(self.peers))
+        return ws
 
 
-def selftest():
-    """Used by the release build to prove the packaged app is complete."""
+# ---------------------------------------------------------------------------
+# Self-test (used by the release build on the packaged app)
+# ---------------------------------------------------------------------------
+
+def selftest(log=print):
+    """Check that everything the app needs is bundled and loads. Raises on failure."""
     import aiohttp.web  # noqa: F401
     import cryptography.x509  # noqa: F401
     import pynput.keyboard  # noqa: F401
@@ -707,86 +548,90 @@ def selftest():
             pad = GamepadOutput()
         except RuntimeError as e:
             if "BUS_NOT_FOUND" in str(e):
-                print("vgamepad loads (ViGEmBus driver not installed here)")
+                log("vgamepad loads (ViGEmBus driver not installed here)")
             elif "TARGET_NOT_PLUGGED_IN" in str(e):
                 # Cloud build machines have the driver but can't plug in devices.
-                print("vgamepad reached the ViGEmBus driver (this machine can't plug in devices)")
+                log("vgamepad reached the ViGEmBus driver (this machine can't plug in devices)")
             else:
                 raise
         else:
             pad.apply({"x": 0.5, "y": 0.0, "lt": 0.0, "rt": 1.0, "buttons": frozenset(["A"])})
             pad.reset()
-            print("virtual Xbox controller created and driven OK")
+            log("virtual Xbox controller created and driven OK")
     ensure_cert("127.0.0.1")
-    assert parse_version("v1.10.0") > parse_version("1.9.9")
-    print("selftest ok (v%s)" % __version__)
+    assert parse_state('{"x": 5, "buttons": ["A", "nope"]}')["x"] == 1.0
+    log("selftest ok (v%s)" % VERSION)
 
+
+# ---------------------------------------------------------------------------
+# Terminal version
+# ---------------------------------------------------------------------------
 
 def main():
     p = argparse.ArgumentParser(description="Use your phone as a tilt steering wheel for your PC.")
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--gamepad", action="store_true", help="virtual Xbox 360 controller (the default)")
     mode.add_argument("--keys", action="store_true", help="keyboard mode (A/D/W/S) instead of a virtual gamepad")
     mode.add_argument("--test", action="store_true", help="just print the phone's input")
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help="port to serve on (default %d)" % DEFAULT_PORT)
     p.add_argument("--host", default="0.0.0.0", help="address to bind (default 0.0.0.0)")
     p.add_argument("--no-update-check", action="store_true", help="don't check GitHub for a newer version")
-    p.add_argument("--version", action="version", version="Phone Steering Wheel v%s" % __version__)
+    p.add_argument("--version", action="version", version="%s v%s" % (APP_NAME, VERSION))
     p.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--just-updated", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--finish-update", metavar="DIR", help=argparse.SUPPRESS)
-    p.add_argument("rest", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     args = p.parse_args()
 
-    if args.finish_update:
-        rest = args.rest[1:] if args.rest[:1] == ["--"] else args.rest
-        finish_update(args.finish_update, rest)
     if args.selftest:
         selftest()
         return
 
-    print("Phone Steering Wheel v%s" % __version__)
-    remove_staging_folder()
-    if args.just_updated:
-        print("Updated to v%s." % __version__)
-    elif not args.no_update_check:
-        check_for_update()
+    mode_name = "test" if args.test else "keys" if args.keys else "gamepad"
+    missing = missing_packages(mode_name)
+    if missing:
+        print("Missing Python package(s): " + ", ".join(missing))
+        print("Install them into THIS Python with:")
+        print("    \"%s\" -m pip install %s" % (sys.executable, " ".join(missing)))
+        print("(Using 'python -m pip' avoids installing into a different Python than the one running this.)")
+        sys.exit(1)
 
-    if args.test:
-        mode_name = "test"
-    elif args.keys:
-        mode_name = "keys"
-    elif args.gamepad or not FROZEN:
-        mode_name = "gamepad"
-    else:
-        mode_name = choose_mode()  # double-clicked app: ask
-    check_dependencies(mode_name)
+    print("%s v%s" % (APP_NAME, VERSION))
+    if not args.no_update_check:
+        import updater
+        rel = updater.check()
+        if rel:
+            print("A new version is available: v%s. Get it with 'git pull' or from %s" % (rel["version"], rel["url"]))
 
-    if mode_name == "gamepad":
-        if FROZEN:
-            output = make_gamepad()
-        else:
-            try:
-                output = GamepadOutput()
-            except Exception as e:  # ViGEmBus driver missing, not Windows, ...
-                print("Could not create the virtual controller: %s" % e)
-                print("vgamepad needs Windows and the ViGEmBus driver (installed with vgamepad).")
-                print("Try --keys for keyboard mode, or --test to just see the input.")
-                sys.exit(1)
-    elif mode_name == "keys":
-        output = KeysOutput()
-    else:
+    if mode_name == "test":
         output = TestOutput()
+    else:
+        try:
+            output = make_output(mode_name)
+        except DriverMissing:
+            print("The virtual Xbox controller needs the free ViGEmBus driver.")
+            msi = vigembus_installer()
+            if msi:
+                print("Install it from: %s" % msi)
+            print("Or use --keys for keyboard mode.")
+            sys.exit(1)
 
+    def on_event(kind, data):
+        if kind == "started":
+            print("=" * 60)
+            print(" %s  |  output: %s" % (APP_NAME, output.name))
+            print("=" * 60)
+            print(" On your phone (same Wi-Fi), open:\n")
+            print("     %s\n" % data)
+            print(" The first time, accept the certificate warning")
+            print(" (Advanced -> Proceed). Ctrl+C here to quit.")
+            print("=" * 60)
+        elif kind == "log":
+            print("\n" + data)
+        elif kind == "stopped" and data:
+            print("\n" + data)
+
+    server = WheelServer(output, port=args.port, host=args.host, on_event=on_event)
     try:
-        asyncio.run(run(args, output))
+        server.run_forever()
     except KeyboardInterrupt:
         print("\nBye.")
-    except OSError as e:
-        print("\nCould not start the server: %s" % e)
-        print("Is something else already using port %d? Try --port." % args.port)
-        pause_before_exit()
-        sys.exit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -1047,12 +892,4 @@ PAGE = r"""<!DOCTYPE html>
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except SystemExit:
-        raise
-    except Exception:
-        import traceback
-        traceback.print_exc()
-        pause_before_exit()
-        sys.exit(1)
+    main()
